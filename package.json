@@ -1,0 +1,19 @@
+{
+  "name": "100milionseek",
+  "version": "0.1.0",
+  "description": "100milionseek provider plugin for Magpie",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": ["index.mjs", "icon.svg", "README.md"],
+  "scripts": { "test": "node --test tests/*.test.mjs" },
+  "engines": { "node": ">=20" },
+  "keywords": ["magpie-plugin", "100milionseek"],
+  "magpie": {
+    "name": "100milionseek",
+    "summary": {
+      "en": "API Key sign-in, models, and daily token quota for 100milionseek",
+      "zh": "100milionseek 的 API Key 登录、模型列表和每日 Token 额度"
+    },
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiI+PHJlY3Qgd2lkdGg9IjMyIiBoZWlnaHQ9IjMyIiByeD0iOCIgZmlsbD0iIzBiMGYwZCIvPjxyZWN0IHg9IjciIHk9IjkiIHdpZHRoPSIzLjIiIGhlaWdodD0iMTQiIHJ4PSIxLjIiIGZpbGw9IiMxMGI5ODEiLz48cmVjdCB4PSIxMi42IiB5PSI5IiB3aWR0aD0iNS42IiBoZWlnaHQ9IjE0IiByeD0iMi44IiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmYiIHN0cm9rZS13aWR0aD0iMi40Ii8+PHJlY3QgeD0iMjAuNCIgeT0iOSIgd2lkdGg9IjUuNiIgaGVpZ2h0PSIxNCIgcng9IjIuOCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjIuNCIvPjwvc3ZnPg=="
+  }
+}
