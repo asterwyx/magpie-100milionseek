@@ -38,6 +38,13 @@ test("one authenticated models request supplies login, models, and quota", async
   assert.equal(models[modelId].name, "DeepSeek");
   assert.deepEqual(models[modelId].limit, { context: 190_000, output: 64_000 });
   assert.deepEqual(models[modelId].api, { id: modelId, url: baseURL, npm: "@ai-sdk/openai-compatible" });
+  assert.deepEqual(models[modelId].capabilities, {
+    input: { text: true },
+    output: { text: true },
+    toolcall: true,
+    reasoning: true,
+  });
+  assert.equal(models[modelId].variants, undefined);
   assert.deepEqual(quota.windows, [{ name: "Daily quota", used: 25, amount: 25, limit: 100, unit: "tokens", resetsAt: reset }]);
   assert.deepEqual(await plugin.auth.loader(async () => account), { apiKey: account.key, baseURL });
   assert.equal(transport.mock.callCount(), 1);
