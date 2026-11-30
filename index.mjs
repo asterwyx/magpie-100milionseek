@@ -40,7 +40,13 @@ function modelForHost(model) {
     name: clean(model.name) || model.id,
     api: { id: model.id, url: BASE_URL, npm: SDK },
     status: "active",
-    capabilities: { input: { text: true }, output: { text: true }, toolcall: documented },
+    capabilities: {
+      input: { text: true },
+      output: { text: true },
+      toolcall: documented,
+      // The vendor lists no levels; Magpie takes the model's known ones.
+      ...(documented ? { reasoning: true } : {}),
+    },
     limit: {
       context: Number.isSafeInteger(context) && context > 0 ? context : documented ? 198_000 : 0,
       output: Number.isSafeInteger(output) && output > 0 ? output : documented ? 64_000 : 0,
