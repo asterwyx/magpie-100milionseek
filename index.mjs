@@ -2,6 +2,26 @@ const ID = "100milionseek";
 const BASE_URL = "https://100milionseek.top/v1";
 const SDK = "@ai-sdk/openai-compatible";
 const FREE_MODEL = "deepseek-v4.1-flash-free";
+const CATALOG_URL = "https://models.opencode.ai/experimental/v2.0/api.json";
+const CATALOG_TIMEOUT_MS = 4_000;
+const CATALOG_TTL_MS = 6 * 60 * 60 * 1000;
+const CATALOG_FAIL_TTL_MS = 10 * 60 * 1000;
+const MODALITIES = ["text", "image", "audio", "video", "pdf"];
+const PROVIDER_PRIORITY = [
+  "deepseek",
+  "zhipuai",
+  "moonshotai",
+  "minimax",
+  "alibaba",
+  "openai",
+  "anthropic",
+  "google",
+  "opencode",
+  "bfl",
+  "black-forest-labs",
+  "fal",
+  "replicate",
+];
 
 function clean(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -30,28 +50,130 @@ function quotaWindow(headers) {
   };
 }
 
-function modelForHost(model) {
-  const documented = model.id === FREE_MODEL;
+function positiveInteger(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+function providerRank(provider) {
+  const rank = PROVIDER_PRIORITY.indexOf(provider);
+  return rank === -1 ? PROVIDER_PRIORITY.length : rank;
+}
+
+function buildCatalogIndex(payload) {
+  const index = new Map();
+  if (!payload || typeof payload !== "object") return index;
+
+  for (const [provider, entry] of Object.entries(payload)) {
+    if (!entry || typeof entry !== "object" || !entry.models || typeof entry.models !== "object") continue;
+    for (const [id, model] of Object.entries(entry.models)) {
+      const key = clean(id).toLowerCase();
+      if (!key || !model || typeof model !== "object") continue;
+      const previous = index.get(key);
+      if (previous && providerRank(previous.provider) <= providerRank(provider)) continue;
+      index.set(key, { provider, entry: model });
+    }
+  }
+  return index;
+}
+
+function modalityFlags(modalities) {
+  const list = Array.isArray(modalities) && modalities.length ? modalities : ["text"];
+  return Object.fromEntries(MODALITIES.map((kind) => [
+    kind,
+    list.some((value) => typeof value === "string" && (value === kind || value.startsWith(`${kind}/`))),
+  ]));
+}
+
+function variantsOf(reasoning) {
+  if (!Array.isArray(reasoning?.effort)) return undefined;
+  const variants = {};
+  for (const value of reasoning.effort) {
+    const level = clean(value);
+    if (level && level !== "default") variants[level] = { reasoningEffort: level };
+  }
+  return Object.keys(variants).length ? variants : undefined;
+}
+
+function modelForHost(model, entry) {
+  const id = clean(model.id);
+  const documented = id === FREE_MODEL;
   const context = model.limit?.context ?? model.context_length;
   const output = model.limit?.output ?? model.max_output_tokens;
+  const catalogContext = entry?.limit?.context;
+  const catalogOutput = entry?.limit?.output;
+  const reasoning = entry?.capabilities?.reasoning;
+  const tools = entry?.capabilities?.tools?.supported;
+  const temperature = entry?.capabilities?.temperature;
+  const input = entry?.modalities?.input;
+  const outputModalities = entry?.modalities?.output;
+  const variants = variantsOf(reasoning);
+  const capabilities = entry ? {
+    input: modalityFlags(input),
+    output: modalityFlags(outputModalities),
+    toolcall: typeof tools === "boolean" ? tools : documented,
+    reasoning: typeof reasoning?.supported === "boolean" ? reasoning.supported : documented,
+    attachment: (Array.isArray(input) ? input : []).some((kind) => (
+      typeof kind === "string" && kind !== "text" && !kind.startsWith("text/")
+    )),
+    ...(typeof temperature === "boolean" ? { temperature } : {}),
+  } : {
+    input: { text: true },
+    output: { text: true },
+    toolcall: documented,
+    ...(documented ? { reasoning: true } : {}),
+  };
   return {
-    id: model.id,
+    id,
     providerID: ID,
-    name: clean(model.name) || model.id,
-    api: { id: model.id, url: BASE_URL, npm: SDK },
+    name: clean(model.name) || clean(entry?.name) || id,
+    api: { id, url: BASE_URL, npm: SDK },
     status: "active",
-    capabilities: {
-      input: { text: true },
-      output: { text: true },
-      toolcall: documented,
-      // The vendor lists no levels; Magpie takes the model's known ones.
-      ...(documented ? { reasoning: true } : {}),
-    },
+    capabilities,
     limit: {
-      context: Number.isSafeInteger(context) && context > 0 ? context : documented ? 198_000 : 0,
-      output: Number.isSafeInteger(output) && output > 0 ? output : documented ? 64_000 : 0,
+      context: positiveInteger(context) ?? (documented ? 198_000 : positiveInteger(catalogContext) ?? 0),
+      output: positiveInteger(output) ?? (documented ? 64_000 : positiveInteger(catalogOutput) ?? 0),
     },
     ...(documented ? { cost: { input: 0, output: 0, cache: { read: 0, write: 0 } } } : {}),
+    ...(variants ? { variants } : {}),
+    ...(typeof temperature === "boolean" ? { temperature } : {}),
+  };
+}
+
+function createCatalogLoader() {
+  let index = new Map();
+  let fetchedAt = 0;
+  let failedAt = 0;
+  let pending;
+
+  return function loadCatalog(signal) {
+    signal?.throwIfAborted();
+    const now = Date.now();
+    if (fetchedAt && now - fetchedAt < CATALOG_TTL_MS) return Promise.resolve(index);
+    if (failedAt && now - failedAt < CATALOG_FAIL_TTL_MS) return Promise.resolve(index);
+    if (pending) return waitFor(pending, signal);
+
+    pending = (async () => {
+      try {
+        const response = await fetch(CATALOG_URL, {
+          headers: { accept: "application/json" },
+          redirect: "error",
+          signal: AbortSignal.timeout(CATALOG_TIMEOUT_MS),
+        });
+        if (!response.ok) throw new Error(`OpenCode model catalog returned HTTP ${response.status}`);
+        const next = buildCatalogIndex(await response.json());
+        if (!next.size) throw new Error("OpenCode model catalog is empty");
+        index = next;
+        fetchedAt = Date.now();
+        failedAt = 0;
+        return index;
+      } catch {
+        failedAt = Date.now();
+        return index;
+      } finally {
+        pending = undefined;
+      }
+    })();
+    return waitFor(pending, signal);
   };
 }
 
@@ -78,7 +200,7 @@ async function fetchSnapshot(key) {
   if (!Array.isArray(data) || data.some((model) => !clean(model?.id))) {
     throw new Error("100milionseek returned an invalid model list");
   }
-  return { models: Object.fromEntries(data.map((model) => [model.id, modelForHost(model)])), quota };
+  return { models: data, quota };
 }
 
 async function waitFor(pending, signal) {
@@ -96,6 +218,7 @@ async function waitFor(pending, signal) {
 
 export default async function HundredMillionSeekPlugin() {
   const snapshots = new Map();
+  const loadCatalog = createCatalogLoader();
 
   async function readSnapshot(key, signal) {
     if (!key) throw Object.assign(new Error("Enter a 100milionseek API Key"), { signIn: "expired" });
@@ -158,9 +281,15 @@ export default async function HundredMillionSeekPlugin() {
       id: ID,
       async models(provider, { auth, signal } = {}) {
         if (!auth) return provider.models;
-        const { models } = await readSnapshot(clean(auth.key), signal);
+        const [{ models }, catalog] = await Promise.all([
+          readSnapshot(clean(auth.key), signal),
+          loadCatalog(signal),
+        ]);
         if (!models) throw new Error("100milionseek daily quota is exhausted");
-        return models;
+        return Object.fromEntries(models.map((model) => {
+          const id = clean(model.id);
+          return [id, modelForHost(model, catalog.get(id.toLowerCase())?.entry)];
+        }));
       },
     },
   };
