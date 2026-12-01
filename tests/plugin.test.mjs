@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { clearCatalogCache } from "magpie-models-dev";
 import createPlugin from "../index.mjs";
 
 const providerId = "100milionseek";
@@ -26,6 +27,8 @@ const catalog = {
     },
   },
 };
+
+test.beforeEach(() => clearCatalogCache());
 
 test("one authenticated models request supplies login, models, quota, and catalog capabilities", async (context) => {
   const requested = [];

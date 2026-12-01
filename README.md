@@ -8,7 +8,7 @@ magpie plugin add ./magpie-100milionseek
 
 在 Magpie 的 Providers 中选择 `100milionseek`，输入 API Key。插件通过 `GET /v1/models` 验证 Key、读取模型列表，并从同一响应的 `x-quota-*` 头读取每日 Token 额度和重置时间。额度于 UTC 00:00 重置，无需签到。
 
-模型能力与思考等级取自 OpenCode v2 模型目录 `https://models.opencode.ai/experimental/v2.0/api.json`：工具调用、图片输入、温度，以及 `deepseek-v4.1-flash-free` 的 `low` / `high` / `max` 三档思考等级都会写入 Magpie 的模型结构。目录暂不可用时，插件仍按 `GET /v1/models` 返回上下文与输出上限，并保留已知模型的内置能力。
+模型能力与思考等级取自 OpenCode v2 模型目录 `https://models.opencode.ai/experimental/v2.0/api.json`，由共享包 `magpie-models-dev` 统一加载和缓存：同一 Magpie 进程内 6 小时内只下载一次，失败后 10 分钟内不重试。工具调用、图片输入、温度，以及 `deepseek-v4.1-flash-free` 的 `low` / `high` / `max` 三档思考等级都会写入 Magpie 的模型结构。目录暂不可用时，插件仍按 `GET /v1/models` 返回上下文与输出上限，并保留已知模型的内置能力。
 
 Magpie 使用账号的 Key 把 OpenAI 兼容聊天请求（含流式请求）发往 `https://100milionseek.top/v1`。插件和供应商均使用内置的官网 favicon。
 
