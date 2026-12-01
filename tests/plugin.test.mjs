@@ -5,15 +5,38 @@ import createPlugin from "../index.mjs";
 
 const providerId = "100milionseek";
 const baseURL = "https://100milionseek.top/v1";
+const catalogURL = "https://models.opencode.ai/experimental/v2.0/api.json";
 const modelId = "deepseek-v4.1-flash-free";
-const account = { type: "api", key: "hms-mock-key" };
+const account = { type: "api", key: "test-api-key" };
 const reset = new Date(Date.now() + 60_000).toISOString();
+const catalog = {
+  opencode: {
+    models: {
+      [modelId]: {
+        id: modelId,
+        name: "DeepSeek V4.1 Flash Free",
+        modalities: { input: ["text", "image/png"], output: ["text"] },
+        capabilities: {
+          tools: { supported: true },
+          reasoning: { supported: true, toggle: true, effort: ["low", "high", "max"] },
+          temperature: true,
+        },
+        limit: { context: 200_000, output: 32_000 },
+      },
+    },
+  },
+};
 
-test("one authenticated models request supplies login, models, and quota", async (context) => {
+test("one authenticated models request supplies login, models, quota, and catalog capabilities", async (context) => {
+  const requested = [];
   const transport = context.mock.method(globalThis, "fetch", async (url, options) => {
+    requested.push({ url: String(url), headers: new Headers(options.headers) });
+    if (url === catalogURL) return Response.json(catalog);
     assert.equal(url, `${baseURL}/models`);
     assert.equal(options.headers.authorization, `Bearer ${account.key}`);
-    return Response.json({ data: [{ id: modelId, name: "DeepSeek", context_length: 190_000 }] }, {
+    return Response.json({
+      data: [{ id: modelId, name: "DeepSeek", context_length: 190_000, max_output_tokens: 65_536 }],
+    }, {
       headers: { "x-quota-limit": "100", "x-quota-remaining": "75", "x-quota-reset": reset },
     });
   });
@@ -36,8 +59,39 @@ test("one authenticated models request supplies login, models, and quota", async
   assert.deepEqual(signedIn, { type: "success", key: account.key });
   assert.deepEqual(Object.keys(models), [modelId]);
   assert.equal(models[modelId].name, "DeepSeek");
-  assert.deepEqual(models[modelId].limit, { context: 190_000, output: 64_000 });
+  assert.deepEqual(models[modelId].limit, { context: 190_000, output: 65_536 });
   assert.deepEqual(models[modelId].api, { id: modelId, url: baseURL, npm: "@ai-sdk/openai-compatible" });
+  assert.deepEqual(models[modelId].capabilities, {
+    input: { text: true, image: true, audio: false, video: false, pdf: false },
+    output: { text: true, image: false, audio: false, video: false, pdf: false },
+    toolcall: true,
+    reasoning: true,
+    attachment: true,
+    temperature: true,
+  });
+  assert.deepEqual(models[modelId].variants, {
+    low: { reasoningEffort: "low" },
+    high: { reasoningEffort: "high" },
+    max: { reasoningEffort: "max" },
+  });
+  assert.equal(models[modelId].temperature, true);
+  assert.deepEqual(models[modelId].cost, { input: 0, output: 0, cache: { read: 0, write: 0 } });
+  assert.deepEqual(quota.windows, [{ name: "Daily quota", used: 25, amount: 25, limit: 100, unit: "tokens", resetsAt: reset }]);
+  assert.deepEqual(await plugin.auth.loader(async () => account), { apiKey: account.key, baseURL });
+  assert.equal(transport.mock.callCount(), 2);
+  assert.equal(requested.filter(({ url }) => url === catalogURL).length, 1);
+  assert.equal(requested.find(({ url }) => url === catalogURL).headers.get("accept"), "application/json");
+  assert.equal(plugin.auth.checkin, undefined);
+});
+
+test("catalog failures keep the documented model capabilities", async (context) => {
+  context.mock.method(globalThis, "fetch", async (url) => {
+    if (url === catalogURL) return new Response(null, { status: 503 });
+    return Response.json({ data: [{ id: modelId, context_length: 198_000 }] });
+  });
+
+  const plugin = await createPlugin();
+  const models = await plugin.provider.models({}, { auth: account });
   assert.deepEqual(models[modelId].capabilities, {
     input: { text: true },
     output: { text: true },
@@ -45,14 +99,47 @@ test("one authenticated models request supplies login, models, and quota", async
     reasoning: true,
   });
   assert.equal(models[modelId].variants, undefined);
-  assert.deepEqual(quota.windows, [{ name: "Daily quota", used: 25, amount: 25, limit: 100, unit: "tokens", resetsAt: reset }]);
-  assert.deepEqual(await plugin.auth.loader(async () => account), { apiKey: account.key, baseURL });
-  assert.equal(transport.mock.callCount(), 1);
-  assert.equal(plugin.auth.checkin, undefined);
+  assert.deepEqual(models[modelId].limit, { context: 198_000, output: 64_000 });
+});
+
+test("the catalog is fetched once and reused", async (context) => {
+  let catalogCalls = 0;
+  context.mock.method(globalThis, "fetch", async (url) => {
+    if (url === catalogURL) {
+      catalogCalls += 1;
+      return Response.json(catalog);
+    }
+    return Response.json({ data: [{ id: modelId, context_length: 190_000, max_output_tokens: 65_536 }] });
+  });
+
+  const plugin = await createPlugin();
+  await plugin.provider.models({}, { auth: account });
+  await plugin.provider.models({}, { auth: account });
+  assert.equal(catalogCalls, 1);
+});
+
+test("models absent from the catalog keep only live limits", async (context) => {
+  const future = "future-model";
+  context.mock.method(globalThis, "fetch", async (url) => {
+    if (url === catalogURL) return Response.json(catalog);
+    return Response.json({ data: [{ id: future, context_length: 8_192, max_output_tokens: 2_048 }] });
+  });
+
+  const plugin = await createPlugin();
+  const models = await plugin.provider.models({}, { auth: account });
+  assert.deepEqual(models[future].capabilities, {
+    input: { text: true },
+    output: { text: true },
+    toolcall: false,
+  });
+  assert.equal(models[future].variants, undefined);
+  assert.deepEqual(models[future].limit, { context: 8_192, output: 2_048 });
+  assert.equal(models[future].cost, undefined);
 });
 
 test("quota stays account-scoped and a rejected key does not become a saved sign-in", async (context) => {
-  context.mock.method(globalThis, "fetch", async (_url, { headers }) => {
+  context.mock.method(globalThis, "fetch", async (url, { headers }) => {
+    if (url === catalogURL) return Response.json(catalog);
     if (headers.authorization !== `Bearer ${account.key}`) return new Response(null, { status: 401 });
     return Response.json({ data: [] });
   });
@@ -60,17 +147,20 @@ test("quota stays account-scoped and a rejected key does not become a saved sign
   assert.deepEqual(await plugin.provider.models({}, { auth: account }), {});
   assert.deepEqual((await plugin.auth.usage(async () => account)).windows, [{ name: "Daily quota", display: "—" }]);
 
-  const rejected = { key: "hms-invalid" };
+  const rejected = { key: "test-invalid-key" };
   assert.equal((await plugin.auth.methods[0].authorize({ apiKey: rejected.key })).type, "failed");
   assert.equal((await plugin.auth.usage(async () => rejected)).signIn, "expired");
   await assert.rejects(plugin.provider.models({}, { auth: rejected }), { signIn: "expired" });
 });
 
 test("an exhausted quota stays readable even if the service rejects the model listing", async (context) => {
-  context.mock.method(globalThis, "fetch", async () => Response.json({ error: { code: "daily_quota_exceeded" } }, {
-    status: 429,
-    headers: { "x-quota-limit": "100", "x-quota-used": "101", "x-quota-remaining": "0", "x-quota-reset": reset },
-  }));
+  context.mock.method(globalThis, "fetch", async (url) => {
+    if (url === catalogURL) return Response.json(catalog);
+    return Response.json({ error: { code: "daily_quota_exceeded" } }, {
+      status: 429,
+      headers: { "x-quota-limit": "100", "x-quota-used": "101", "x-quota-remaining": "0", "x-quota-reset": reset },
+    });
+  });
   const plugin = await createPlugin();
   const { windows } = await plugin.auth.usage(async () => account);
   assert.equal(windows[0].used, 100);
