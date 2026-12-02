@@ -1,14 +1,29 @@
-import {
-  CATALOG_SOURCES,
-  capabilityFlags,
-  createCatalogLoader,
-  variantsFromReasoning,
-} from "magpie-models-dev";
+import { Models } from "@opencode-ai/models";
 
 const ID = "100milionseek";
 const BASE_URL = "https://100milionseek.top/v1";
 const SDK = "@ai-sdk/openai-compatible";
 const FREE_MODEL = "deepseek-v4.1-flash-free";
+const MODELS_DEV_BASE_URL = "https://models.opencode.ai";
+const MODALITIES = ["text", "image", "audio", "video", "pdf"];
+const PROVIDER_PRIORITY = [
+  "deepseek",
+  "zhipuai",
+  "moonshotai",
+  "minimax",
+  "alibaba",
+  "openai",
+  "anthropic",
+  "google",
+  "xai",
+  "mistral",
+  "opencode",
+  "bfl",
+  "black-forest-labs",
+  "fal",
+  "replicate",
+];
+const catalogClient = Models.make({ baseUrl: MODELS_DEV_BASE_URL });
 
 function clean(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -41,6 +56,117 @@ function positiveInteger(value) {
   return Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
+function providerRank(provider) {
+  const rank = PROVIDER_PRIORITY.indexOf(provider);
+  return rank === -1 ? PROVIDER_PRIORITY.length : rank;
+}
+
+function modelFields(entry, reasoningOptions) {
+  if (!entry || typeof entry !== "object") return null;
+  const fields = { ...entry };
+  delete fields.id;
+  return {
+    ...fields,
+    ...(Array.isArray(reasoningOptions) && reasoningOptions.length
+      ? { reasoning_options: reasoningOptions }
+      : {}),
+  };
+}
+
+function buildModelCatalog(models, providers) {
+  const catalog = new Map();
+  const ranks = new Map();
+
+  if (models && typeof models === "object") {
+    for (const [key, entry] of Object.entries(models)) {
+      if (!entry || typeof entry !== "object") continue;
+      const slash = key.indexOf("/");
+      if (slash < 1) continue;
+      const provider = key.slice(0, slash);
+      const id = key.slice(slash + 1);
+      if (!id) continue;
+      const modelID = id.toLowerCase();
+      const rank = providerRank(provider);
+      const previousRank = ranks.get(modelID);
+      if (previousRank !== undefined && previousRank <= rank) continue;
+      const fields = modelFields(entry, providers?.[provider]?.models?.[id]?.reasoning_options);
+      if (!fields) continue;
+      ranks.set(modelID, rank);
+      catalog.set(modelID, fields);
+    }
+  }
+
+  // Provider-specific entries fill in models the provider-agnostic map omits,
+  // such as OpenCode's own free models.
+  if (providers && typeof providers === "object") {
+    for (const [provider, info] of Object.entries(providers)) {
+      const providerModels = info?.models;
+      if (!providerModels || typeof providerModels !== "object") continue;
+      for (const [id, entry] of Object.entries(providerModels)) {
+        const modelID = id.toLowerCase();
+        if (!modelID) continue;
+        const rank = providerRank(provider);
+        const previousRank = ranks.get(modelID);
+        const existing = catalog.get(modelID);
+        if (existing && previousRank !== undefined && previousRank < rank) continue;
+        if (existing && previousRank === rank) {
+          if (!existing.reasoning_options
+            && Array.isArray(entry?.reasoning_options)
+            && entry.reasoning_options.length) {
+            catalog.set(modelID, { ...existing, reasoning_options: entry.reasoning_options });
+          }
+          continue;
+        }
+        const fields = modelFields(entry, entry?.reasoning_options);
+        if (!fields) continue;
+        ranks.set(modelID, rank);
+        catalog.set(modelID, fields);
+      }
+    }
+  }
+
+  return catalog;
+}
+
+function modalityFlags(values) {
+  if (!Array.isArray(values)) return undefined;
+  return Object.fromEntries(MODALITIES.map((kind) => [
+    kind,
+    values.some((value) => typeof value === "string" && (value === kind || value.startsWith(`${kind}/`))),
+  ]));
+}
+
+function capabilityFlags(entry) {
+  const modalities = entry?.modalities && typeof entry.modalities === "object" ? entry.modalities : {};
+  const input = modalityFlags(modalities.input);
+  const output = modalityFlags(modalities.output);
+  const reasoning = typeof entry?.reasoning === "boolean" ? entry.reasoning : undefined;
+  const toolcall = typeof entry?.tool_call === "boolean" ? entry.tool_call : undefined;
+  const temperature = typeof entry?.temperature === "boolean" ? entry.temperature : undefined;
+  const attachment = typeof entry?.attachment === "boolean" ? entry.attachment
+    : input ? Object.entries(input).some(([kind, enabled]) => kind !== "text" && enabled) : undefined;
+  return {
+    ...(input ? { input } : {}),
+    ...(output ? { output } : {}),
+    ...(reasoning !== undefined ? { reasoning } : {}),
+    ...(toolcall !== undefined ? { toolcall } : {}),
+    ...(attachment !== undefined ? { attachment } : {}),
+    ...(temperature !== undefined ? { temperature } : {}),
+  };
+}
+
+function variantsFromReasoning(meta) {
+  const options = Array.isArray(meta?.reasoning_options) ? meta.reasoning_options : [];
+  const effort = options.find((option) => option?.type === "effort" && Array.isArray(option.values))?.values;
+  if (!effort?.length) return undefined;
+  const variants = {};
+  for (const value of effort) {
+    const level = clean(value);
+    if (level && level !== "default") variants[level] = { reasoningEffort: level };
+  }
+  return Object.keys(variants).length ? variants : undefined;
+}
+
 function modelForHost(model, entry) {
   const id = clean(model.id);
   const documented = id === FREE_MODEL;
@@ -48,16 +174,8 @@ function modelForHost(model, entry) {
   const output = model.limit?.output ?? model.max_output_tokens;
   const catalogContext = entry?.limit?.context;
   const catalogOutput = entry?.limit?.output;
-  const flags = entry ? capabilityFlags(entry) : undefined;
   const variants = variantsFromReasoning(entry);
-  const capabilities = entry ? {
-    input: flags.input ?? { text: true },
-    output: flags.output ?? { text: true },
-    toolcall: flags.toolcall ?? documented,
-    reasoning: flags.reasoning ?? documented,
-    attachment: flags.attachment ?? false,
-    ...(typeof flags.temperature === "boolean" ? { temperature: flags.temperature } : {}),
-  } : {
+  const capabilities = entry ? capabilityFlags(entry) : {
     input: { text: true },
     output: { text: true },
     toolcall: documented,
@@ -76,8 +194,17 @@ function modelForHost(model, entry) {
     },
     ...(documented ? { cost: { input: 0, output: 0, cache: { read: 0, write: 0 } } } : {}),
     ...(variants ? { variants } : {}),
-    ...(typeof flags?.temperature === "boolean" ? { temperature: flags.temperature } : {}),
+    ...(typeof entry?.temperature === "boolean" ? { temperature: entry.temperature } : {}),
   };
+}
+
+async function catalogOf(signal) {
+  try {
+    const payload = await catalogClient.catalog({ signal });
+    return buildModelCatalog(payload?.models, payload?.providers);
+  } catch {
+    return new Map();
+  }
 }
 
 async function fetchSnapshot(key) {
@@ -121,10 +248,6 @@ async function waitFor(pending, signal) {
 
 export default async function HundredMillionSeekPlugin() {
   const snapshots = new Map();
-  const catalogLoader = createCatalogLoader({
-    source: CATALOG_SOURCES.v2,
-    timeout: 4_000,
-  });
 
   async function readSnapshot(key, signal) {
     if (!key) throw Object.assign(new Error("Enter a 100milionseek API Key"), { signIn: "expired" });
@@ -189,7 +312,7 @@ export default async function HundredMillionSeekPlugin() {
         if (!auth) return provider.models;
         const [{ models }, catalog] = await Promise.all([
           readSnapshot(clean(auth.key), signal),
-          catalogLoader.load({ signal }),
+          catalogOf(signal),
         ]);
         if (!models) throw new Error("100milionseek daily quota is exhausted");
         return Object.fromEntries(models.map((model) => {
