@@ -1,41 +1,44 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { clearCatalogCache } from "magpie-models-dev";
 import createPlugin from "../index.mjs";
 
 const providerId = "100milionseek";
 const baseURL = "https://100milionseek.top/v1";
-const catalogURL = "https://models.opencode.ai/experimental/v2.0/api.json";
+const catalogURL = "https://models.opencode.ai/catalog.json";
 const modelId = "deepseek-v4.1-flash-free";
 const account = { type: "api", key: "test-api-key" };
 const reset = new Date(Date.now() + 60_000).toISOString();
 const catalog = {
-  opencode: {
-    models: {
-      [modelId]: {
-        id: modelId,
-        name: "DeepSeek V4.1 Flash Free",
-        modalities: { input: ["text", "image/png"], output: ["text"] },
-        capabilities: {
-          tools: { supported: true },
-          reasoning: { supported: true, toggle: true, effort: ["low", "high", "max"] },
+  models: {},
+  providers: {
+    opencode: {
+      models: {
+        [modelId]: {
+          id: modelId,
+          name: "DeepSeek V4.1 Flash Free",
+          attachment: true,
+          reasoning: true,
+          reasoning_options: [
+            { type: "toggle" },
+            { type: "effort", values: ["low", "high", "max"] },
+          ],
+          tool_call: true,
           temperature: true,
+          modalities: { input: ["text", "image"], output: ["text"] },
+          limit: { context: 200_000, output: 32_000 },
         },
-        limit: { context: 200_000, output: 32_000 },
       },
     },
   },
 };
 
-test.beforeEach(() => clearCatalogCache());
-
 test("one authenticated models request supplies login, models, quota, and catalog capabilities", async (context) => {
   const requested = [];
   const transport = context.mock.method(globalThis, "fetch", async (url, options) => {
     requested.push({ url: String(url), headers: new Headers(options.headers) });
-    if (url === catalogURL) return Response.json(catalog);
-    assert.equal(url, `${baseURL}/models`);
+    if (String(url) === catalogURL) return Response.json(catalog);
+    assert.equal(String(url), `${baseURL}/models`);
     assert.equal(options.headers.authorization, `Bearer ${account.key}`);
     return Response.json({
       data: [{ id: modelId, name: "DeepSeek", context_length: 190_000, max_output_tokens: 65_536 }],
@@ -83,13 +86,12 @@ test("one authenticated models request supplies login, models, quota, and catalo
   assert.deepEqual(await plugin.auth.loader(async () => account), { apiKey: account.key, baseURL });
   assert.equal(transport.mock.callCount(), 2);
   assert.equal(requested.filter(({ url }) => url === catalogURL).length, 1);
-  assert.equal(requested.find(({ url }) => url === catalogURL).headers.get("accept"), "application/json");
   assert.equal(plugin.auth.checkin, undefined);
 });
 
 test("catalog failures keep the documented model capabilities", async (context) => {
   context.mock.method(globalThis, "fetch", async (url) => {
-    if (url === catalogURL) return new Response(null, { status: 503 });
+    if (String(url) === catalogURL) return new Response(null, { status: 503 });
     return Response.json({ data: [{ id: modelId, context_length: 198_000 }] });
   });
 
@@ -105,10 +107,10 @@ test("catalog failures keep the documented model capabilities", async (context) 
   assert.deepEqual(models[modelId].limit, { context: 198_000, output: 64_000 });
 });
 
-test("the catalog is fetched once and reused", async (context) => {
+test("each model refresh reads the catalog again", async (context) => {
   let catalogCalls = 0;
   context.mock.method(globalThis, "fetch", async (url) => {
-    if (url === catalogURL) {
+    if (String(url) === catalogURL) {
       catalogCalls += 1;
       return Response.json(catalog);
     }
@@ -118,13 +120,13 @@ test("the catalog is fetched once and reused", async (context) => {
   const plugin = await createPlugin();
   await plugin.provider.models({}, { auth: account });
   await plugin.provider.models({}, { auth: account });
-  assert.equal(catalogCalls, 1);
+  assert.equal(catalogCalls, 2);
 });
 
 test("models absent from the catalog keep only live limits", async (context) => {
   const future = "future-model";
   context.mock.method(globalThis, "fetch", async (url) => {
-    if (url === catalogURL) return Response.json(catalog);
+    if (String(url) === catalogURL) return Response.json(catalog);
     return Response.json({ data: [{ id: future, context_length: 8_192, max_output_tokens: 2_048 }] });
   });
 
@@ -142,7 +144,7 @@ test("models absent from the catalog keep only live limits", async (context) => 
 
 test("quota stays account-scoped and a rejected key does not become a saved sign-in", async (context) => {
   context.mock.method(globalThis, "fetch", async (url, { headers }) => {
-    if (url === catalogURL) return Response.json(catalog);
+    if (String(url) === catalogURL) return Response.json(catalog);
     if (headers.authorization !== `Bearer ${account.key}`) return new Response(null, { status: 401 });
     return Response.json({ data: [] });
   });
@@ -158,7 +160,7 @@ test("quota stays account-scoped and a rejected key does not become a saved sign
 
 test("an exhausted quota stays readable even if the service rejects the model listing", async (context) => {
   context.mock.method(globalThis, "fetch", async (url) => {
-    if (url === catalogURL) return Response.json(catalog);
+    if (String(url) === catalogURL) return Response.json(catalog);
     return Response.json({ error: { code: "daily_quota_exceeded" } }, {
       status: 429,
       headers: { "x-quota-limit": "100", "x-quota-used": "101", "x-quota-remaining": "0", "x-quota-reset": reset },
