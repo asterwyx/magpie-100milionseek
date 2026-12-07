@@ -159,18 +159,35 @@ test("quota stays account-scoped and a rejected key does not become a saved sign
 });
 
 test("an exhausted quota stays readable even if the service rejects the model listing", async (context) => {
+  const resetAt = "2026-11-13T00:00:00.000Z";
   context.mock.method(globalThis, "fetch", async (url) => {
     if (String(url) === catalogURL) return Response.json(catalog);
-    return Response.json({ error: { code: "daily_quota_exceeded" } }, {
+    return Response.json({
+      error: {
+        message: "You have exceeded your daily allowance.",
+        type: "rate_limit_error",
+        code: "daily_quota_exceeded",
+        limit: 100_000_000,
+        used: 100_000_412,
+        reset_at: resetAt,
+        retry_after_s: 30_512,
+      },
+    }, {
       status: 429,
-      headers: { "x-quota-limit": "100", "x-quota-used": "101", "x-quota-remaining": "0", "x-quota-reset": reset },
+      headers: { "x-quota-remaining": "0", "retry-after": "30512" },
     });
   });
   const plugin = await createPlugin();
-  const { windows } = await plugin.auth.usage(async () => account);
-  assert.equal(windows[0].used, 100);
-  assert.equal(windows[0].amount, 101);
-  assert.equal(windows[0].resetsAt, reset);
+  const { windows, error } = await plugin.auth.usage(async () => account);
+  assert.equal(error, undefined);
+  assert.deepEqual(windows, [{
+    name: "Daily quota",
+    limit: 100_000_000,
+    unit: "tokens",
+    amount: 100_000_412,
+    used: 100,
+    resetsAt: resetAt,
+  }]);
   await assert.rejects(plugin.provider.models({}, { auth: account }), /daily quota is exhausted/);
 });
 
