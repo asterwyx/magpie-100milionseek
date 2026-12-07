@@ -36,19 +36,29 @@ function quotaNumber(headers, name) {
   return Number.isFinite(number) && number >= 0 ? number : undefined;
 }
 
-function quotaWindow(headers) {
-  const limit = quotaNumber(headers, "limit");
+function quotaCount(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function quotaWindow(headers, error) {
+  const limit = quotaNumber(headers, "limit") ?? quotaCount(error?.limit);
   const remaining = quotaNumber(headers, "remaining");
-  const used = quotaNumber(headers, "used") ?? (
+  const used = quotaNumber(headers, "used") ?? quotaCount(error?.used) ?? (
     limit !== undefined && remaining !== undefined ? Math.max(0, limit - remaining) : undefined
   );
   const reset = Date.parse(headers.get("x-quota-reset"));
+  const bodyReset = Date.parse(error?.reset_at);
+  const retryAfter = quotaCount(error?.retry_after_s);
+  const resetsAt = Number.isFinite(reset) ? reset
+    : Number.isFinite(bodyReset) ? bodyReset
+    : retryAfter !== undefined ? Date.now() + retryAfter * 1000
+    : undefined;
   return {
     name: "Daily quota",
     ...(limit > 0 ? { limit, unit: "tokens" } : {}),
     ...(used !== undefined ? { amount: used } : {}),
     ...(limit > 0 && used !== undefined ? { used: Math.min(100, used / limit * 100) } : { display: "—" }),
-    ...(Number.isFinite(reset) ? { resetsAt: new Date(reset).toISOString() } : {}),
+    ...(resetsAt !== undefined ? { resetsAt: new Date(resetsAt).toISOString() } : {}),
   };
 }
 
@@ -220,8 +230,8 @@ async function fetchSnapshot(key) {
   if (!response.ok) {
     if (response.status === 429) {
       const body = await response.json().catch(() => null);
-      if (body?.error?.code === "daily_quota_exceeded" && quota.used === 100) {
-        return { models: null, quota };
+      if (body?.error?.code === "daily_quota_exceeded") {
+        return { models: null, quota: quotaWindow(response.headers, body.error) };
       }
     }
     throw new Error(`100milionseek /models returned HTTP ${response.status}`);
