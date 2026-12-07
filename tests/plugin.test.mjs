@@ -107,6 +107,28 @@ test("catalog failures keep the documented model capabilities", async (context) 
   assert.deepEqual(models[modelId].limit, { context: 198_000, output: 64_000 });
 });
 
+test("a hanging catalog is abandoned at the catalog timeout", async (context) => {
+  context.mock.method(globalThis, "fetch", (url, options) => {
+    if (String(url) === catalogURL) {
+      return new Promise((_, reject) => {
+        options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true });
+      });
+    }
+    return Promise.resolve(Response.json({ data: [{ id: modelId, context_length: 198_000 }] }));
+  });
+
+  const plugin = await createPlugin({ catalogTimeout: 20 });
+  const models = await plugin.provider.models({}, { auth: account });
+  assert.deepEqual(models[modelId].capabilities, {
+    input: { text: true },
+    output: { text: true },
+    toolcall: true,
+    reasoning: true,
+  });
+  assert.equal(models[modelId].variants, undefined);
+  assert.deepEqual(models[modelId].limit, { context: 198_000, output: 64_000 });
+});
+
 test("each model refresh reads the catalog again", async (context) => {
   let catalogCalls = 0;
   context.mock.method(globalThis, "fetch", async (url) => {

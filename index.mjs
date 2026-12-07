@@ -5,6 +5,7 @@ const BASE_URL = "https://100milionseek.top/v1";
 const SDK = "@ai-sdk/openai-compatible";
 const FREE_MODEL = "deepseek-v4.1-flash-free";
 const MODELS_DEV_BASE_URL = "https://models.opencode.ai";
+const CATALOG_TIMEOUT_MS = 5_000;
 const MODALITIES = ["text", "image", "audio", "video", "pdf"];
 const PROVIDER_PRIORITY = [
   "deepseek",
@@ -198,9 +199,10 @@ function modelForHost(model, entry) {
   };
 }
 
-async function catalogOf(signal) {
+async function catalogOf(signal, timeout) {
+  const deadline = AbortSignal.timeout(timeout);
   try {
-    const payload = await catalogClient.catalog({ signal });
+    const payload = await catalogClient.catalog({ signal: signal ? AbortSignal.any([signal, deadline]) : deadline });
     return buildModelCatalog(payload?.models, payload?.providers);
   } catch {
     return new Map();
@@ -246,7 +248,7 @@ async function waitFor(pending, signal) {
   }
 }
 
-export default async function HundredMillionSeekPlugin() {
+export default async function HundredMillionSeekPlugin({ catalogTimeout = CATALOG_TIMEOUT_MS } = {}) {
   const snapshots = new Map();
 
   async function readSnapshot(key, signal) {
@@ -312,7 +314,7 @@ export default async function HundredMillionSeekPlugin() {
         if (!auth) return provider.models;
         const [{ models }, catalog] = await Promise.all([
           readSnapshot(clean(auth.key), signal),
-          catalogOf(signal),
+          catalogOf(signal, catalogTimeout),
         ]);
         if (!models) throw new Error("100milionseek daily quota is exhausted");
         return Object.fromEntries(models.map((model) => {
