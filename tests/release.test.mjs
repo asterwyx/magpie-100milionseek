@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { checkRelease, VERSION_FILES } from "../scripts/release.mjs";
 
@@ -44,4 +45,13 @@ test("manual checks without a commit compare the manifest only", () => {
     packageVersion: "0.2.1",
     releaseVersion: "0.2.1",
   }), []);
+});
+
+test("the release workflow cannot be dispatched manually or skip the commit check", async () => {
+  const workflow = await readFile(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+  assert.doesNotMatch(workflow, /workflow_dispatch/);
+  assert.match(workflow, /branches: \[main\]/);
+  assert.match(workflow, /paths:\s*\n\s*- release\.json/);
+  assert.match(workflow, /github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'/);
+  assert.match(workflow, /run: node scripts\/release\.mjs --changed "\$GITHUB_SHA"/);
 });

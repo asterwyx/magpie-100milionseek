@@ -28,4 +28,4 @@ Magpie 的 models hook 返回值会整体替换宿主已有的模型表：`inter
 
 ## 发版
 
-`.github/workflows/release.yml` 由 `release.json` 的变更触发。把 `release.json` 与 `package.json` 的 `version` 一起改成新版本并推送到 `main`，工作流会先跑 `npm test`，检查发版提交本身覆盖所有版本记录文件（`package.json`、`release.json`），再创建 `v<version>` tag 和 GitHub Release。配置 `NPM_TOKEN` 时同一工作流会执行 `npm publish`；没有配置则只发 GitHub Release。PR 阶段不会发布。
+`.github/workflows/release.yml` 只由推送到 `main` 的 `release.json` 变更触发，不支持手动触发或非 `main` 分支。把 `release.json` 与 `package.json` 的 `version` 一起改成新版本并推送到 `main`，工作流会先跑 `npm test`，再对触发提交执行 `scripts/release.mjs --changed`，检查发版提交本身覆盖所有版本记录文件（`package.json`、`release.json`），最后创建 `v<version>` tag 和 GitHub Release。配置 `NPM_TOKEN` 时同一工作流会执行 `npm publish`；没有配置则只发 GitHub Release。PR 阶段不会发布。
