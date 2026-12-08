@@ -1,12 +1,16 @@
 {
   "name": "100milionseek",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "100milionseek provider plugin for Magpie",
+  "repository": { "type": "git", "url": "git+https://github.com/asterwyx/magpie-100milionseek.git" },
   "type": "module",
   "main": "./index.mjs",
   "files": ["index.mjs", "icon.svg", "README.md"],
   "dependencies": { "@opencode-ai/models": "0.0.152" },
-  "scripts": { "test": "node --test tests/*.test.mjs" },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "check-release": "node scripts/check-release.mjs"
+  },
   "engines": { "node": ">=20" },
   "keywords": ["magpie-plugin", "100milionseek"],
   "magpie": {
