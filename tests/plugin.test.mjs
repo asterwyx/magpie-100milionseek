@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import createPlugin from "../index.mjs";
+import createPlugin, { normalizeSystemOne } from "../index.mjs";
 
 const providerId = "100milionseek";
 const baseURL = "https://100milionseek.top/v1";
 const catalogURL = "https://models.opencode.ai/catalog.json";
 const modelId = "deepseek-v4.1-flash-free";
+const judgeId = "jev-1.13-free";
 const account = { type: "api", key: "test-api-key" };
 const reset = new Date(Date.now() + 60_000).toISOString();
 const catalog = {
@@ -63,17 +64,26 @@ test("one authenticated models request supplies login, models, quota, and catalo
     plugin.auth.usage(async () => account),
   ]);
   assert.deepEqual(signedIn, { type: "success", key: account.key });
-  assert.deepEqual(Object.keys(models), [modelId]);
+  assert.deepEqual(Object.keys(models), [modelId, judgeId]);
   assert.equal(models[modelId].name, "DeepSeek");
   assert.deepEqual(models[modelId].limit, { context: 190_000, output: 65_536 });
   assert.deepEqual(models[modelId].api, { id: modelId, url: baseURL, npm: "@ai-sdk/openai-compatible" });
   assert.deepEqual(models[modelId].capabilities, {
     input: { text: true, image: true, audio: false, video: false, pdf: false },
     output: { text: true, image: false, audio: false, video: false, pdf: false },
-    toolcall: true,
     reasoning: true,
-    attachment: true,
     temperature: true,
+  });
+  assert.equal(models[modelId].capabilities.toolcall, undefined);
+  assert.equal(models[modelId].capabilities.attachment, undefined);
+  assert.equal(models[modelId].free, undefined);
+  assert.equal(config.provider[providerId].decide, true);
+  assert.equal(models[judgeId].decides, true);
+  assert.equal(models[judgeId].free, undefined);
+  assert.deepEqual(models[judgeId].api, {
+    id: judgeId,
+    url: baseURL,
+    npm: "@ai-sdk/openai-compatible",
   });
   assert.deepEqual(models[modelId].variants, {
     low: { reasoningEffort: "low" },
@@ -83,7 +93,10 @@ test("one authenticated models request supplies login, models, quota, and catalo
   assert.equal(models[modelId].temperature, true);
   assert.deepEqual(models[modelId].cost, { input: 0, output: 0, cache: { read: 0, write: 0 } });
   assert.deepEqual(quota.windows, [{ name: "Daily quota", used: 25, amount: 25, limit: 100, unit: "tokens", resetsAt: reset }]);
-  assert.deepEqual(await plugin.auth.loader(async () => account), { apiKey: account.key, baseURL });
+  const loader = await plugin.auth.loader(async () => account);
+  assert.equal(loader.apiKey, account.key);
+  assert.equal(loader.baseURL, baseURL);
+  assert.equal(typeof loader.fetch, "function");
   assert.equal(transport.mock.callCount(), 2);
   assert.equal(requested.filter(({ url }) => url === catalogURL).length, 1);
   assert.equal(plugin.auth.checkin, undefined);
@@ -100,7 +113,6 @@ test("catalog failures keep the documented model capabilities", async (context) 
   assert.deepEqual(models[modelId].capabilities, {
     input: { text: true },
     output: { text: true },
-    toolcall: true,
     reasoning: true,
   });
   assert.equal(models[modelId].variants, undefined);
@@ -118,11 +130,11 @@ test("a hanging catalog is abandoned at the catalog timeout", async (context) =>
   });
 
   const plugin = await createPlugin({ catalogTimeout: 20 });
-  const models = await plugin.provider.models({}, { auth: account });
+  const keepAlive = setTimeout(() => {}, 100);
+  const models = await plugin.provider.models({}, { auth: account }).finally(() => clearTimeout(keepAlive));
   assert.deepEqual(models[modelId].capabilities, {
     input: { text: true },
     output: { text: true },
-    toolcall: true,
     reasoning: true,
   });
   assert.equal(models[modelId].variants, undefined);
@@ -157,7 +169,6 @@ test("models absent from the catalog keep only live limits", async (context) => 
   assert.deepEqual(models[future].capabilities, {
     input: { text: true },
     output: { text: true },
-    toolcall: false,
   });
   assert.equal(models[future].variants, undefined);
   assert.deepEqual(models[future].limit, { context: 8_192, output: 2_048 });
@@ -171,7 +182,7 @@ test("quota stays account-scoped and a rejected key does not become a saved sign
     return Response.json({ data: [] });
   });
   const plugin = await createPlugin();
-  assert.deepEqual(await plugin.provider.models({}, { auth: account }), {});
+  assert.deepEqual(Object.keys(await plugin.provider.models({}, { auth: account })), [judgeId]);
   assert.deepEqual((await plugin.auth.usage(async () => account)).windows, [{ name: "Daily quota", display: "—" }]);
 
   const rejected = { key: "test-invalid-key" };
@@ -211,6 +222,104 @@ test("an exhausted quota stays readable even if the service rejects the model li
     resetsAt: resetAt,
   }]);
   await assert.rejects(plugin.provider.models({}, { auth: account }), /daily quota is exhausted/);
+});
+
+test("a Cloudflare 403 is an ordinary error, not a sign-in expiry", async (context) => {
+  context.mock.method(globalThis, "fetch", async (url) => {
+    if (String(url) === catalogURL) return Response.json(catalog);
+    return new Response("<html>blocked by Cloudflare</html>", {
+      status: 403,
+      headers: { "content-type": "text/html" },
+    });
+  });
+  const plugin = await createPlugin();
+  const usage = await plugin.auth.usage(async () => account);
+  assert.equal(usage.signIn, "kept");
+  assert.match(usage.error, /HTTP 403/);
+  await assert.rejects(plugin.provider.models({}, { auth: account }), (error) => {
+    assert.match(error.message, /HTTP 403/);
+    assert.equal(error.signIn, undefined);
+    return true;
+  });
+});
+
+test("vendor key error codes expire the sign-in outside 401", async (context) => {
+  context.mock.method(globalThis, "fetch", async (url) => {
+    if (String(url) === catalogURL) return Response.json(catalog);
+    return Response.json({ error: { code: "invalid_api_key", message: "The key is wrong." } }, { status: 400 });
+  });
+  const plugin = await createPlugin();
+  assert.equal((await plugin.auth.usage(async () => account)).signIn, "expired");
+  await assert.rejects(plugin.provider.models({}, { auth: account }), { signIn: "expired" });
+});
+
+test("string context and output limits are kept as live limits", async (context) => {
+  context.mock.method(globalThis, "fetch", async (url) => {
+    if (String(url) === catalogURL) return Response.json({ models: {}, providers: {} });
+    return Response.json({
+      data: [
+        { id: modelId, context_length: " 190000 ", max_output_tokens: "65536" },
+        { id: "future-model", context_length: "not-a-number" },
+      ],
+    });
+  });
+  const plugin = await createPlugin();
+  const models = await plugin.provider.models({}, { auth: account });
+  assert.deepEqual(models[modelId].limit, { context: 190_000, output: 65_536 });
+  assert.equal(models["future-model"].limit.context, 0);
+});
+
+test("the System One judge is listed and its probabilities become Magpie answers", async (context) => {
+  let request;
+  context.mock.method(globalThis, "fetch", async (url, options) => {
+    if (String(url) === catalogURL) return Response.json({ models: {}, providers: {} });
+    if (String(url) === `${baseURL}/models`) return Response.json({ data: [] });
+    assert.equal(String(url), `${baseURL}/systemone`);
+    request = JSON.parse(options.body);
+    return Response.json({ answers: { intent: 0.91, effort: { probability: "0.2" } } });
+  });
+
+  const plugin = await createPlugin();
+  const models = await plugin.provider.models({}, { auth: account });
+  assert.equal(models[judgeId].decides, true);
+  assert.equal(models[judgeId].free, undefined);
+
+  const loader = await plugin.auth.loader(async () => account);
+  const response = await loader.fetch(`${baseURL}/systemone`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${account.key}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      model: judgeId,
+      state: { message: "hello" },
+      questions: { intent: { type: "choice" }, effort: { type: "noul" } },
+    }),
+  });
+  const body = await response.json();
+  assert.deepEqual(body.answers, { intent: { score: 0.91 }, effort: { score: 0.2 } });
+  assert.equal(request.model, judgeId);
+  assert.deepEqual(request.questions, { intent: { type: "choice" }, effort: { type: "noul" } });
+});
+
+test("System One normalization leaves Magpie-shaped answers and bare lists readable", () => {
+  const shaped = {
+    model: judgeId,
+    answers: { intent: { choice: "coding", confidence: 0.9 } },
+  };
+  assert.deepEqual(normalizeSystemOne(shaped, {}), shaped);
+  assert.deepEqual(normalizeSystemOne({ answers: [0.2, 0.9] }, ["a", "b"]).answers, {
+    a: { score: 0.2 },
+    b: { score: 0.9 },
+  });
+  assert.deepEqual(normalizeSystemOne({ error: { message: "nope" } }, {}), { error: { message: "nope" } });
+});
+
+test("non-System One requests pass through the loader fetch untouched", async (context) => {
+  const payload = { choices: [{ message: { content: "hello" } }] };
+  context.mock.method(globalThis, "fetch", async () => Response.json(payload));
+  const plugin = await createPlugin();
+  const loader = await plugin.auth.loader(async () => account);
+  const response = await loader.fetch(`${baseURL}/chat/completions`, { method: "POST", body: "{}" });
+  assert.deepEqual(await response.json(), payload);
 });
 
 test("the plugin metadata embeds the bundled favicon", async () => {

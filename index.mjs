@@ -4,6 +4,7 @@ const ID = "100milionseek";
 const BASE_URL = "https://100milionseek.top/v1";
 const SDK = "@ai-sdk/openai-compatible";
 const FREE_MODEL = "deepseek-v4.1-flash-free";
+const JUDGE_MODEL = "jev-1.13-free";
 const MODELS_DEV_BASE_URL = "https://models.opencode.ai";
 const CATALOG_TIMEOUT_MS = 5_000;
 const MODALITIES = ["text", "image", "audio", "video", "pdf"];
@@ -64,7 +65,8 @@ function quotaWindow(headers, error) {
 }
 
 function positiveInteger(value) {
-  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  const number = typeof value === "string" && value.trim() ? Number(value) : value;
+  return Number.isSafeInteger(number) && number > 0 ? number : undefined;
 }
 
 function providerRank(provider) {
@@ -152,16 +154,11 @@ function capabilityFlags(entry) {
   const input = modalityFlags(modalities.input);
   const output = modalityFlags(modalities.output);
   const reasoning = typeof entry?.reasoning === "boolean" ? entry.reasoning : undefined;
-  const toolcall = typeof entry?.tool_call === "boolean" ? entry.tool_call : undefined;
   const temperature = typeof entry?.temperature === "boolean" ? entry.temperature : undefined;
-  const attachment = typeof entry?.attachment === "boolean" ? entry.attachment
-    : input ? Object.entries(input).some(([kind, enabled]) => kind !== "text" && enabled) : undefined;
   return {
     ...(input ? { input } : {}),
     ...(output ? { output } : {}),
     ...(reasoning !== undefined ? { reasoning } : {}),
-    ...(toolcall !== undefined ? { toolcall } : {}),
-    ...(attachment !== undefined ? { attachment } : {}),
     ...(temperature !== undefined ? { temperature } : {}),
   };
 }
@@ -189,7 +186,6 @@ function modelForHost(model, entry) {
   const capabilities = entry ? capabilityFlags(entry) : {
     input: { text: true },
     output: { text: true },
-    toolcall: documented,
     ...(documented ? { reasoning: true } : {}),
   };
   return {
@@ -209,6 +205,109 @@ function modelForHost(model, entry) {
   };
 }
 
+function judgeModel() {
+  return {
+    id: JUDGE_MODEL,
+    providerID: ID,
+    name: "JEV 1.13 judge",
+    api: { id: JUDGE_MODEL, url: BASE_URL, npm: SDK },
+    status: "active",
+    capabilities: { input: { text: true }, output: { text: true } },
+    limit: { context: 0, output: 0 },
+    decides: true,
+  };
+}
+
+function probabilityOf(value) {
+  const number = typeof value === "number" ? value
+    : typeof value === "string" && value.trim() ? Number(value) : NaN;
+  return Number.isFinite(number) ? number : null;
+}
+
+function answerOf(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  if (value.score !== undefined || value.confidence !== undefined || value.choice !== undefined) return value;
+  const probability = probabilityOf(value.probability ?? value.p ?? value.value);
+  return probability === null ? null : { score: probability };
+}
+
+function questionNames(questions) {
+  if (Array.isArray(questions)) {
+    return questions
+      .map((question) => question?.key ?? question?.name ?? question?.id ?? question)
+      .filter((question) => typeof question === "string" && question);
+  }
+  if (questions && typeof questions === "object") return Object.keys(questions);
+  return [];
+}
+
+export function normalizeSystemOne(body, questions) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return body;
+  const source = body.answers ?? body.probabilities ?? body.scores ?? body.results;
+  if (source === undefined || source === null) return body;
+
+  const answers = {};
+  let renamed = false;
+  if (Array.isArray(source)) {
+    const named = questionNames(questions);
+    for (const [index, row] of source.entries()) {
+      const question = row && typeof row === "object" && !Array.isArray(row)
+        ? row.question ?? row.id ?? row.name
+        : named[index];
+      const probability = row && typeof row === "object" && !Array.isArray(row)
+        ? probabilityOf(row.probability ?? row.p ?? row.score ?? row.value)
+        : probabilityOf(row);
+      if (question !== undefined && probability !== null) {
+        answers[String(question)] = { score: probability };
+        renamed = true;
+      }
+    }
+  } else if (typeof source === "object") {
+    for (const [question, value] of Object.entries(source)) {
+      const answer = answerOf(value);
+      if (answer) {
+        answers[question] = answer;
+        if (answer !== value) renamed = true;
+        continue;
+      }
+      const probability = probabilityOf(value);
+      if (probability !== null) {
+        answers[question] = { score: probability };
+        renamed = true;
+      }
+    }
+  }
+  return renamed ? { ...body, answers } : body;
+}
+
+function judgeFetch() {
+  return async function fetchJudge(input, init) {
+    const url = String(input instanceof Request ? input.url : input);
+    const judge = new URL(url).pathname.endsWith("/systemone");
+    let asked;
+    if (judge && typeof init?.body === "string") {
+      try {
+        asked = JSON.parse(init.body)?.questions;
+      } catch {
+        // Not JSON: the vendor's own refusal is the answer.
+      }
+    }
+    const response = await fetch(input, init);
+    if (!judge) return response;
+    const text = await response.text();
+    let answered = text;
+    try {
+      const parsed = JSON.parse(text);
+      answered = JSON.stringify(normalizeSystemOne(parsed, parsed?.questions ?? asked));
+    } catch {
+      // Non-JSON: hand the vendor's body back untouched.
+    }
+    const headers = new Headers(response.headers);
+    for (const name of ["content-length", "content-encoding", "transfer-encoding"]) headers.delete(name);
+    return new Response(answered, { status: response.status, statusText: response.statusText, headers });
+  };
+}
+
 async function catalogOf(signal, timeout) {
   const deadline = AbortSignal.timeout(timeout);
   try {
@@ -225,16 +324,18 @@ async function fetchSnapshot(key) {
     redirect: "error",
     signal: AbortSignal.timeout(10_000),
   });
-  if (response.status === 401 || response.status === 403) {
+  if (response.status === 401) {
     throw Object.assign(new Error("100milionseek API Key is invalid or expired"), { signIn: "expired" });
   }
   const quota = quotaWindow(response.headers);
   if (!response.ok) {
-    if (response.status === 429) {
-      const body = await response.json().catch(() => null);
-      if (body?.error?.code === "daily_quota_exceeded") {
-        return { models: null, quota: quotaWindow(response.headers, body.error) };
-      }
+    const body = await response.json().catch(() => null);
+    const code = clean(body?.error?.code);
+    if (code === "invalid_api_key" || code === "missing_api_key") {
+      throw Object.assign(new Error("100milionseek API Key is invalid or expired"), { signIn: "expired" });
+    }
+    if (response.status === 429 && code === "daily_quota_exceeded") {
+      return { models: null, quota: quotaWindow(response.headers, body.error) };
     }
     throw new Error(`100milionseek /models returned HTTP ${response.status}`);
   }
@@ -282,7 +383,7 @@ export default async function HundredMillionSeekPlugin({ catalogTimeout = CATALO
   return {
     config(cfg) {
       cfg.provider ??= {};
-      cfg.provider[ID] = { ...cfg.provider[ID], name: ID, api: BASE_URL, npm: SDK };
+      cfg.provider[ID] = { ...cfg.provider[ID], name: ID, api: BASE_URL, npm: SDK, decide: true };
     },
     auth: {
       provider: ID,
@@ -290,10 +391,24 @@ export default async function HundredMillionSeekPlugin({ catalogTimeout = CATALO
       methods: [{
         type: "api",
         label: "API Key",
+        labels: {
+          zh: "API 密钥",
+          "zh-TW": "API 金鑰",
+          ja: "API キー",
+          de: "API-Schlüssel",
+        },
+        placeholder: "hms-…",
         prompts: [{
           type: "password",
           key: "apiKey",
           message: "100milionseek API Key",
+          messages: {
+            zh: "100milionseek API 密钥",
+            "zh-TW": "100milionseek API 金鑰",
+            ja: "100milionseek API キー",
+            de: "100milionseek API-Schlüssel",
+          },
+          placeholder: "hms-…",
           validate: (value) => clean(value) ? undefined : "Enter a 100milionseek API Key",
         }],
         async authorize(inputs, { signal } = {}) {
@@ -307,7 +422,7 @@ export default async function HundredMillionSeekPlugin({ catalogTimeout = CATALO
         },
       }],
       async loader(getAuth) {
-        return { baseURL: BASE_URL, apiKey: clean((await getAuth())?.key) };
+        return { baseURL: BASE_URL, apiKey: clean((await getAuth())?.key), fetch: judgeFetch() };
       },
       async usage(getAuth, _provider, { signal } = {}) {
         try {
@@ -327,10 +442,14 @@ export default async function HundredMillionSeekPlugin({ catalogTimeout = CATALO
           catalogOf(signal, catalogTimeout),
         ]);
         if (!models) throw new Error("100milionseek daily quota is exhausted");
-        return Object.fromEntries(models.map((model) => {
+        const entries = Object.fromEntries(models.map((model) => {
           const id = clean(model.id);
           return [id, modelForHost(model, catalog.get(id.toLowerCase()))];
         }));
+        entries[JUDGE_MODEL] = entries[JUDGE_MODEL]
+          ? { ...entries[JUDGE_MODEL], decides: true }
+          : judgeModel();
+        return entries;
       },
     },
   };
