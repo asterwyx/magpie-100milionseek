@@ -7,6 +7,7 @@ const providerId = "100milionseek";
 const baseURL = "https://100milionseek.top/v1";
 const catalogURL = "https://models.opencode.ai/catalog.json";
 const modelId = "deepseek-v4.1-flash-free";
+const decisionModelId = "jev-latest";
 const account = { type: "api", key: "test-api-key" };
 const reset = new Date(Date.now() + 60_000).toISOString();
 const catalog = {
@@ -54,8 +55,11 @@ test("one authenticated models request supplies login, models, quota, and catalo
   assert.equal(config.provider[providerId].api, baseURL);
   assert.equal(plugin.auth.provider, providerId);
   const [login] = plugin.auth.methods;
+  assert.equal(login.label, "API Key");
+  assert.equal(login.labels.zh, "API 密钥");
   assert.equal(login.prompts.length, 1);
   assert.equal(login.prompts[0].type, "password");
+  assert.equal(login.prompts[0].messages.zh, "100milionseek API 密钥");
   assert.equal(typeof login.prompts[0].validate(" "), "string");
   const [signedIn, models, quota] = await Promise.all([
     login.authorize({ apiKey: ` ${account.key} ` }),
@@ -63,16 +67,14 @@ test("one authenticated models request supplies login, models, quota, and catalo
     plugin.auth.usage(async () => account),
   ]);
   assert.deepEqual(signedIn, { type: "success", key: account.key });
-  assert.deepEqual(Object.keys(models), [modelId]);
+  assert.deepEqual(Object.keys(models), [modelId, decisionModelId]);
   assert.equal(models[modelId].name, "DeepSeek");
   assert.deepEqual(models[modelId].limit, { context: 190_000, output: 65_536 });
   assert.deepEqual(models[modelId].api, { id: modelId, url: baseURL, npm: "@ai-sdk/openai-compatible" });
   assert.deepEqual(models[modelId].capabilities, {
     input: { text: true, image: true, audio: false, video: false, pdf: false },
     output: { text: true, image: false, audio: false, video: false, pdf: false },
-    toolcall: true,
     reasoning: true,
-    attachment: true,
     temperature: true,
   });
   assert.deepEqual(models[modelId].variants, {
@@ -100,7 +102,6 @@ test("catalog failures keep the documented model capabilities", async (context) 
   assert.deepEqual(models[modelId].capabilities, {
     input: { text: true },
     output: { text: true },
-    toolcall: true,
     reasoning: true,
   });
   assert.equal(models[modelId].variants, undefined);
@@ -111,22 +112,28 @@ test("a hanging catalog is abandoned at the catalog timeout", async (context) =>
   context.mock.method(globalThis, "fetch", (url, options) => {
     if (String(url) === catalogURL) {
       return new Promise((_, reject) => {
+        if (options.signal.aborted) return reject(options.signal.reason);
         options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true });
       });
     }
     return Promise.resolve(Response.json({ data: [{ id: modelId, context_length: 198_000 }] }));
   });
 
-  const plugin = await createPlugin({ catalogTimeout: 20 });
-  const models = await plugin.provider.models({}, { auth: account });
-  assert.deepEqual(models[modelId].capabilities, {
-    input: { text: true },
-    output: { text: true },
-    toolcall: true,
-    reasoning: true,
-  });
-  assert.equal(models[modelId].variants, undefined);
-  assert.deepEqual(models[modelId].limit, { context: 198_000, output: 64_000 });
+  // AbortSignal.timeout is unref'd; keep the test's event loop alive until it fires.
+  const keepAlive = setTimeout(() => {}, 1_000);
+  try {
+    const plugin = await createPlugin({ catalogTimeout: 20 });
+    const models = await plugin.provider.models({}, { auth: account });
+    assert.deepEqual(models[modelId].capabilities, {
+      input: { text: true },
+      output: { text: true },
+      reasoning: true,
+    });
+    assert.equal(models[modelId].variants, undefined);
+    assert.deepEqual(models[modelId].limit, { context: 198_000, output: 64_000 });
+  } finally {
+    clearTimeout(keepAlive);
+  }
 });
 
 test("each model refresh reads the catalog again", async (context) => {
@@ -157,7 +164,6 @@ test("models absent from the catalog keep only live limits", async (context) => 
   assert.deepEqual(models[future].capabilities, {
     input: { text: true },
     output: { text: true },
-    toolcall: false,
   });
   assert.equal(models[future].variants, undefined);
   assert.deepEqual(models[future].limit, { context: 8_192, output: 2_048 });
@@ -211,6 +217,87 @@ test("an exhausted quota stays readable even if the service rejects the model li
     resetsAt: resetAt,
   }]);
   await assert.rejects(plugin.provider.models({}, { auth: account }), /daily quota is exhausted/);
+});
+
+test("a 403 is an ordinary failure, not an expired sign-in", async (context) => {
+  context.mock.method(globalThis, "fetch", async (url) => {
+    if (String(url) === catalogURL) return Response.json(catalog);
+    return new Response("<html>Just a moment...</html>", {
+      status: 403,
+      headers: { "content-type": "text/html" },
+    });
+  });
+
+  const plugin = await createPlugin();
+  const { error, signIn } = await plugin.auth.usage(async () => account);
+  assert.match(error, /HTTP 403/);
+  assert.equal(signIn, "kept");
+  await assert.rejects(plugin.provider.models({}, { auth: account }), (failure) => {
+    assert.equal(failure.signIn, undefined);
+    assert.match(failure.message, /HTTP 403/);
+    return true;
+  });
+});
+
+test("the vendor's API key error codes mark the sign-in expired", async (context) => {
+  const codes = {
+    "key-invalid": "invalid_api_key",
+    "key-missing": "missing_api_key",
+  };
+  context.mock.method(globalThis, "fetch", async (url, { headers }) => {
+    if (String(url) === catalogURL) return Response.json(catalog);
+    const code = codes[headers.authorization.slice("Bearer ".length)];
+    return Response.json({ error: { code } }, { status: 403 });
+  });
+
+  const plugin = await createPlugin();
+  for (const [key, code] of Object.entries(codes)) {
+    await assert.rejects(plugin.provider.models({}, { auth: { key } }), { signIn: "expired" }, code);
+  }
+});
+
+test("string context_length and max_output_tokens are kept as numbers", async (context) => {
+  context.mock.method(globalThis, "fetch", async (url) => {
+    if (String(url) === catalogURL) return Response.json(catalog);
+    return Response.json({
+      data: [{ id: modelId, context_length: "205000", max_output_tokens: "40000" }],
+    });
+  });
+
+  const plugin = await createPlugin();
+  const models = await plugin.provider.models({}, { auth: account });
+  assert.deepEqual(models[modelId].limit, { context: 205_000, output: 40_000 });
+});
+
+test("the free daily model still spends the daily allowance, so it is not marked free", async (context) => {
+  context.mock.method(globalThis, "fetch", async (url) => {
+    if (String(url) === catalogURL) return Response.json(catalog);
+    return Response.json({ data: [{ id: modelId, context_length: 198_000 }] });
+  });
+
+  const plugin = await createPlugin();
+  const models = await plugin.provider.models({}, { auth: account });
+  // 100milionseek's docs define the 100M daily allowance as this model's tokens.
+  assert.equal(models[modelId].free, undefined);
+  assert.deepEqual(models[modelId].cost, { input: 0, output: 0, cache: { read: 0, write: 0 } });
+});
+
+test("the provider declares System One and lists a decision model aliasing the vendor model", async (context) => {
+  context.mock.method(globalThis, "fetch", async (url) => {
+    if (String(url) === catalogURL) return Response.json(catalog);
+    return Response.json({ data: [{ id: modelId, context_length: 198_000 }] });
+  });
+
+  const plugin = await createPlugin();
+  const config = {};
+  plugin.config(config);
+  assert.equal(config.provider[providerId].decide, true);
+
+  const models = await plugin.provider.models({}, { auth: account });
+  assert.equal(models[decisionModelId].decides, true);
+  assert.equal(models[decisionModelId].api.id, modelId);
+  assert.equal(models[decisionModelId].api.url, baseURL);
+  assert.equal(models[modelId].decides, undefined);
 });
 
 test("the plugin metadata embeds the bundled favicon", async () => {

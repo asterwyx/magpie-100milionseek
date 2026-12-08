@@ -4,6 +4,7 @@ const ID = "100milionseek";
 const BASE_URL = "https://100milionseek.top/v1";
 const SDK = "@ai-sdk/openai-compatible";
 const FREE_MODEL = "deepseek-v4.1-flash-free";
+const DECISION_MODEL = "jev-latest";
 const MODELS_DEV_BASE_URL = "https://models.opencode.ai";
 const CATALOG_TIMEOUT_MS = 5_000;
 const MODALITIES = ["text", "image", "audio", "video", "pdf"];
@@ -64,7 +65,8 @@ function quotaWindow(headers, error) {
 }
 
 function positiveInteger(value) {
-  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  const number = typeof value === "string" ? Number(value.trim()) : value;
+  return Number.isSafeInteger(number) && number > 0 ? number : undefined;
 }
 
 function providerRank(provider) {
@@ -152,16 +154,11 @@ function capabilityFlags(entry) {
   const input = modalityFlags(modalities.input);
   const output = modalityFlags(modalities.output);
   const reasoning = typeof entry?.reasoning === "boolean" ? entry.reasoning : undefined;
-  const toolcall = typeof entry?.tool_call === "boolean" ? entry.tool_call : undefined;
   const temperature = typeof entry?.temperature === "boolean" ? entry.temperature : undefined;
-  const attachment = typeof entry?.attachment === "boolean" ? entry.attachment
-    : input ? Object.entries(input).some(([kind, enabled]) => kind !== "text" && enabled) : undefined;
   return {
     ...(input ? { input } : {}),
     ...(output ? { output } : {}),
     ...(reasoning !== undefined ? { reasoning } : {}),
-    ...(toolcall !== undefined ? { toolcall } : {}),
-    ...(attachment !== undefined ? { attachment } : {}),
     ...(temperature !== undefined ? { temperature } : {}),
   };
 }
@@ -189,7 +186,6 @@ function modelForHost(model, entry) {
   const capabilities = entry ? capabilityFlags(entry) : {
     input: { text: true },
     output: { text: true },
-    toolcall: documented,
     ...(documented ? { reasoning: true } : {}),
   };
   return {
@@ -209,6 +205,19 @@ function modelForHost(model, entry) {
   };
 }
 
+function decisionModelForHost(upstreamId) {
+  return {
+    id: DECISION_MODEL,
+    providerID: ID,
+    name: "JEV judge",
+    api: { id: upstreamId, url: BASE_URL, npm: SDK },
+    status: "active",
+    capabilities: { input: { text: true }, output: { text: true } },
+    limit: { context: 198_000, output: 0 },
+    decides: true,
+  };
+}
+
 async function catalogOf(signal, timeout) {
   const deadline = AbortSignal.timeout(timeout);
   try {
@@ -225,16 +234,15 @@ async function fetchSnapshot(key) {
     redirect: "error",
     signal: AbortSignal.timeout(10_000),
   });
-  if (response.status === 401 || response.status === 403) {
-    throw Object.assign(new Error("100milionseek API Key is invalid or expired"), { signIn: "expired" });
-  }
   const quota = quotaWindow(response.headers);
   if (!response.ok) {
-    if (response.status === 429) {
-      const body = await response.json().catch(() => null);
-      if (body?.error?.code === "daily_quota_exceeded") {
-        return { models: null, quota: quotaWindow(response.headers, body.error) };
-      }
+    const body = await response.json().catch(() => null);
+    const code = clean(body?.error?.code);
+    if (response.status === 401 || code === "invalid_api_key" || code === "missing_api_key") {
+      throw Object.assign(new Error("100milionseek API Key is invalid or expired"), { signIn: "expired" });
+    }
+    if (response.status === 429 && code === "daily_quota_exceeded") {
+      return { models: null, quota: quotaWindow(response.headers, body.error) };
     }
     throw new Error(`100milionseek /models returned HTTP ${response.status}`);
   }
@@ -282,7 +290,7 @@ export default async function HundredMillionSeekPlugin({ catalogTimeout = CATALO
   return {
     config(cfg) {
       cfg.provider ??= {};
-      cfg.provider[ID] = { ...cfg.provider[ID], name: ID, api: BASE_URL, npm: SDK };
+      cfg.provider[ID] = { ...cfg.provider[ID], name: ID, api: BASE_URL, npm: SDK, decide: true };
     },
     auth: {
       provider: ID,
@@ -290,10 +298,12 @@ export default async function HundredMillionSeekPlugin({ catalogTimeout = CATALO
       methods: [{
         type: "api",
         label: "API Key",
+        labels: { zh: "API 密钥", "zh-TW": "API 金鑰" },
         prompts: [{
           type: "password",
           key: "apiKey",
           message: "100milionseek API Key",
+          messages: { zh: "100milionseek API 密钥", "zh-TW": "100milionseek API 金鑰" },
           validate: (value) => clean(value) ? undefined : "Enter a 100milionseek API Key",
         }],
         async authorize(inputs, { signal } = {}) {
@@ -327,10 +337,15 @@ export default async function HundredMillionSeekPlugin({ catalogTimeout = CATALO
           catalogOf(signal, catalogTimeout),
         ]);
         if (!models) throw new Error("100milionseek daily quota is exhausted");
-        return Object.fromEntries(models.map((model) => {
+        const listed = Object.fromEntries(models.map((model) => {
           const id = clean(model.id);
           return [id, modelForHost(model, catalog.get(id.toLowerCase()))];
         }));
+        const upstream = listed[FREE_MODEL] ? FREE_MODEL : Object.keys(listed)[0];
+        if (upstream && !listed[DECISION_MODEL]) {
+          listed[DECISION_MODEL] = decisionModelForHost(upstream);
+        }
+        return listed;
       },
     },
   };
