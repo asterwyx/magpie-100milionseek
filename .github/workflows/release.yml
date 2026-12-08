@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - release.json
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -16,13 +17,33 @@ concurrency:
 
 jobs:
   release:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          fetch-tags: true
+      - name: Resolve the release commit in this range
+        id: release
+        env:
+          BEFORE: ${{ github.event_name == 'push' && github.event.before || '' }}
+          AFTER: ${{ github.sha }}
+        run: |
+          if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            TAG=$(git tag --sort=-v:refname --merged HEAD --list 'v*' | head -1)
+            if [ -z "$TAG" ]; then
+              echo "::error::no previous release tag to compare against"
+              exit 1
+            fi
+            BEFORE=$(git rev-parse "$TAG^{commit}")
+            echo "Manual release: comparing $TAG ($BEFORE) with $AFTER"
+          fi
+          SHA=$(node scripts/release.mjs --push-range "$BEFORE..$AFTER" --print-sha)
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "before=$BEFORE" >> "$GITHUB_OUTPUT"
+          echo "after=$AFTER" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -30,7 +51,16 @@ jobs:
       - run: npm install --no-package-lock --ignore-scripts
       - run: npm test
       - name: Check the release commit covers every version file
-        run: node scripts/release.mjs --changed "$GITHUB_SHA"
+        env:
+          RELEASE_SHA: ${{ steps.release.outputs.sha }}
+        run: node scripts/release.mjs --changed "$RELEASE_SHA"
+      - name: Ensure the version is not already released
+        run: |
+          VERSION=$(node -p "JSON.parse(require('node:fs').readFileSync('release.json','utf8')).version")
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null 2>&1; then
+            echo "::error::tag v$VERSION already exists"
+            exit 1
+          fi
       - name: Publish to npm when configured
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -46,8 +76,4 @@ jobs:
         run: |
           VERSION=$(node -p "JSON.parse(require('node:fs').readFileSync('release.json','utf8')).version")
           TAG="v$VERSION"
-          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
-            echo "::error::tag $TAG already exists"
-            exit 1
-          fi
           gh release create "$TAG" --target "$GITHUB_SHA" --title "v$VERSION" --generate-notes
