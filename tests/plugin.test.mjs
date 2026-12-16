@@ -9,7 +9,6 @@ const catalogURL = "https://models.opencode.ai/catalog.json";
 const modelId = "deepseek-v4.1-flash-free";
 const judgeId = "jev-1.13-free";
 const account = { type: "api", key: "test-api-key" };
-const reset = new Date(Date.now() + 60_000).toISOString();
 const catalog = {
   models: {},
   providers: {
@@ -44,7 +43,7 @@ test("one authenticated models request supplies login, models, quota, and catalo
     return Response.json({
       data: [{ id: modelId, name: "DeepSeek", context_length: 190_000, max_output_tokens: 65_536 }],
     }, {
-      headers: { "x-quota-limit": "100", "x-quota-remaining": "75", "x-quota-reset": reset },
+      headers: { "x-quota-limit": "100", "x-quota-remaining": "75" },
     });
   });
 
@@ -92,7 +91,7 @@ test("one authenticated models request supplies login, models, quota, and catalo
   });
   assert.equal(models[modelId].temperature, true);
   assert.deepEqual(models[modelId].cost, { input: 0, output: 0, cache: { read: 0, write: 0 } });
-  assert.deepEqual(quota.windows, [{ name: "Daily quota", used: 25, amount: 25, limit: 100, unit: "tokens", resetsAt: reset }]);
+  assert.deepEqual(quota.windows, [{ name: "Free token quota", used: 25, amount: 25, limit: 100, unit: "tokens" }]);
   const loader = await plugin.auth.loader(async () => account);
   assert.equal(loader.apiKey, account.key);
   assert.equal(loader.baseURL, baseURL);
@@ -183,7 +182,7 @@ test("quota stays account-scoped and a rejected key does not become a saved sign
   });
   const plugin = await createPlugin();
   assert.deepEqual(Object.keys(await plugin.provider.models({}, { auth: account })), [judgeId]);
-  assert.deepEqual((await plugin.auth.usage(async () => account)).windows, [{ name: "Daily quota", display: "—" }]);
+  assert.deepEqual((await plugin.auth.usage(async () => account)).windows, [{ name: "Free token quota", display: "—" }]);
 
   const rejected = { key: "test-invalid-key" };
   assert.equal((await plugin.auth.methods[0].authorize({ apiKey: rejected.key })).type, "failed");
@@ -192,7 +191,6 @@ test("quota stays account-scoped and a rejected key does not become a saved sign
 });
 
 test("an exhausted quota stays readable even if the service rejects the model listing", async (context) => {
-  const resetAt = "2026-11-13T00:00:00.000Z";
   context.mock.method(globalThis, "fetch", async (url) => {
     if (String(url) === catalogURL) return Response.json(catalog);
     return Response.json({
@@ -202,7 +200,6 @@ test("an exhausted quota stays readable even if the service rejects the model li
         code: "daily_quota_exceeded",
         limit: 100_000_000,
         used: 100_000_412,
-        reset_at: resetAt,
         retry_after_s: 30_512,
       },
     }, {
@@ -214,14 +211,13 @@ test("an exhausted quota stays readable even if the service rejects the model li
   const { windows, error } = await plugin.auth.usage(async () => account);
   assert.equal(error, undefined);
   assert.deepEqual(windows, [{
-    name: "Daily quota",
+    name: "Free token quota",
     limit: 100_000_000,
     unit: "tokens",
     amount: 100_000_412,
     used: 100,
-    resetsAt: resetAt,
   }]);
-  await assert.rejects(plugin.provider.models({}, { auth: account }), /daily quota is exhausted/);
+  await assert.rejects(plugin.provider.models({}, { auth: account }), /free token quota is exhausted/);
 });
 
 test("a Cloudflare 403 is an ordinary error, not a sign-in expiry", async (context) => {

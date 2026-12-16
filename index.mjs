@@ -48,19 +48,11 @@ function quotaWindow(headers, error) {
   const used = quotaNumber(headers, "used") ?? quotaCount(error?.used) ?? (
     limit !== undefined && remaining !== undefined ? Math.max(0, limit - remaining) : undefined
   );
-  const reset = Date.parse(headers.get("x-quota-reset"));
-  const bodyReset = Date.parse(error?.reset_at);
-  const retryAfter = quotaCount(error?.retry_after_s);
-  const resetsAt = Number.isFinite(reset) ? reset
-    : Number.isFinite(bodyReset) ? bodyReset
-    : retryAfter !== undefined ? Date.now() + retryAfter * 1000
-    : undefined;
   return {
-    name: "Daily quota",
+    name: "Free token quota",
     ...(limit > 0 ? { limit, unit: "tokens" } : {}),
     ...(used !== undefined ? { amount: used } : {}),
     ...(limit > 0 && used !== undefined ? { used: Math.min(100, used / limit * 100) } : { display: "—" }),
-    ...(resetsAt !== undefined ? { resetsAt: new Date(resetsAt).toISOString() } : {}),
   };
 }
 
@@ -367,10 +359,7 @@ export default async function HundredMillionSeekPlugin({ catalogTimeout = CATALO
     signal?.throwIfAborted();
     if (!snapshots.has(key)) {
       snapshots.set(key, fetchSnapshot(key).then((snapshot) => {
-        const reset = Date.parse(snapshot.quota.resetsAt);
-        const ttl = Number.isFinite(reset) ? Math.min(5_000, reset - Date.now()) : 5_000;
-        if (ttl > 0) setTimeout(() => snapshots.delete(key), ttl).unref?.();
-        else snapshots.delete(key);
+        setTimeout(() => snapshots.delete(key), 5_000).unref?.();
         return snapshot;
       }, (error) => {
         snapshots.delete(key);
@@ -441,7 +430,7 @@ export default async function HundredMillionSeekPlugin({ catalogTimeout = CATALO
           readSnapshot(clean(auth.key), signal),
           catalogOf(signal, catalogTimeout),
         ]);
-        if (!models) throw new Error("100milionseek daily quota is exhausted");
+        if (!models) throw new Error("100milionseek free token quota is exhausted");
         const entries = Object.fromEntries(models.map((model) => {
           const id = clean(model.id);
           return [id, modelForHost(model, catalog.get(id.toLowerCase()))];
